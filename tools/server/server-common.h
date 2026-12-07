@@ -86,6 +86,9 @@ struct server_grammar_trigger {
 
 json format_error_response(const std::string & message, const enum error_type type);
 
+// post-parse adjustments of the server params (shared by the single-model and the multi-model server)
+void server_params_adjust(common_params & params);
+
 //
 // random string / id
 //

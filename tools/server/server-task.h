@@ -29,6 +29,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_SLOT_ERASE,
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
+    SERVER_TASK_TYPE_MODEL_UNLOAD, // multi-model mode only, handled by the model registry
 };
 
 // TODO: change this to more generic "response_format" to replace the "format_response_*" in server-common
@@ -134,6 +135,9 @@ struct task_result_state {
 
 struct server_task {
     int id = -1; // to be filled by server_queue
+
+    // index of the model group this task is for (-1 = default group, or all groups for metrics)
+    int id_model = -1;
 
     // TODO @ngxson : remove this field and implement a mapping task_id -> idx in the response_reader
     size_t index = 0; // used when there are multiple prompts (batch request)
@@ -533,6 +537,12 @@ struct server_task_result_metrics : server_task_result {
     // while we can also use std::vector<server_slot> this requires copying the slot object which can be quite messy
     // therefore, we use json to temporarily store the slot.to_json() result
     json slots_data = json::array();
+
+    // per-model metrics (model name -> metrics without the slots), only used in multi-model mode
+    json models_data = json::object();
+
+    // add the counters of another result (multi-model mode: one result per model group)
+    void accumulate(const server_task_result_metrics & other);
 
     virtual json to_json() override;
 };

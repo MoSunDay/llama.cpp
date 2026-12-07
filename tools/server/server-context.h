@@ -3,14 +3,18 @@
 #include "server-http.h"
 #include "server-task.h"
 #include "server-queue.h"
+#include "preset.h"
 
 #include <nlohmann/json_fwd.hpp>
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <set>
 
-struct server_context_impl; // private implementation
+struct server_context_impl; // private implementation (one model group)
+struct server_model_registry; // multi-model mode
+struct server_model_presets;  // model presets, see multi/server-model-presets.h
 
 struct server_context_meta {
     std::string build_info;
@@ -80,8 +84,6 @@ static server_state server_state_from_str(const std::string & str) {
 using server_state_callback_t = std::function<void(server_state, json /* payload */)>;
 
 struct server_context {
-    std::unique_ptr<server_context_impl> impl;
-
     server_context();
     ~server_context();
 
@@ -89,25 +91,52 @@ struct server_context {
     // returns true on success
     bool load_model(common_params & params);
 
+    // multi-model mode: create one model group per preset, no model is loaded yet
+    // must be called instead of load_model(), before the HTTP routes are set up
+    // throws std::runtime_error on invalid configuration
+    void init_models(common_params & params, const server_model_presets & presets);
+
+    // multi-model mode: load the models marked load_on_startup (bounded by models_max)
+    // call after init_models() and after the routes are bound, returns false if the default model cannot be loaded
+    bool load_models();
+
     // this function will block main thread until termination
     void start_loop();
 
     // terminate main loop (will unblock start_loop)
     void terminate();
 
-    // get the underlaying llama_context, can return nullptr if sleeping
+    // get the underlaying llama_context of the default model, can return nullptr if sleeping
     // not thread-safe, should only be used from the main thread
     llama_context * get_llama_context() const;
 
     // get a new response reader, used by CLI application
     server_response_reader get_response_reader();
 
-    // get server metadata (read-only), can only be called after load_model()
+    // get server metadata (read-only) of the default model, can only be called after load_model()
     // not thread-safe, should only be used from the main thread
     server_context_meta get_meta() const;
 
     // note: must be set before load_model() is called
     void set_state_callback(server_state_callback_t callback);
+
+    // only available in multi-model mode (after init_models())
+    server_model_registry * get_registry() const { return registry.get(); }
+
+    // the default model group (the only one in single-model mode), never nullptr after load_model() / init_models()
+    server_context_impl * default_group() const;
+
+private:
+
+    // task queue shared by all model groups, declared first so that it outlives them
+    server_queue queue_tasks;
+    server_response queue_results;
+
+    // the model group in single-model mode (nullptr in multi-model mode)
+    std::unique_ptr<server_context_impl> impl;
+    std::unique_ptr<server_model_registry> registry;
+
+    server_state_callback_t callback_state = [](server_state, json) -> void {};
 };
 
 
@@ -115,14 +144,16 @@ struct server_context {
 struct server_res_generator;
 
 struct server_routes {
-    server_routes(const common_params & params, server_context & ctx_server);
+    // id_model_override selects the model group tasks are posted to (-1 = default group / all groups for metrics)
+    server_routes(const common_params & params, server_context_impl & ctx_server, int id_model_override = INT32_MIN);
 
     void init_routes();
 
-    // note: this is not thread-safe and can only when ctx_http.is_ready is false
-    void update_meta(const server_context & ctx_server) {
-        this->meta = std::make_unique<server_context_meta>(ctx_server.get_meta());
-    }
+    // note: this is not thread-safe, it must be called before HTTP threads can reach these routes
+    void update_meta(server_context_impl & ctx_server);
+
+    // note: only valid after update_meta(), the chat templates outlive the model (sleeping state)
+    const server_context_meta & get_meta() const { return *meta; }
 
     // handlers using lambda function, so that they can capture `this` without `std::bind`
     // they won't be called until ctx_http.is_ready is set to true
@@ -174,6 +205,7 @@ private:
 
     const common_params & params;
     const server_context_impl & ctx_server;
+    const int id_model;
 
     server_queue & queue_tasks;
     server_response & queue_results;

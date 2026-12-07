@@ -17,6 +17,15 @@ add_library(${TARGET} STATIC
     server-common.h
     server-context.cpp
     server-context.h
+    server-context-impl.h
+    server-slot.h
+    multi/server-model-presets.cpp
+    multi/server-model-presets.h
+    multi/server-model-registry.cpp
+    multi/server-model-registry.h
+    multi/server-model-registry-loop.cpp
+    multi/server-model-routes.cpp
+    multi/server-model-routes.h
     server-stream.cpp
     server-stream.h
     server-tools.cpp

@@ -4,6 +4,7 @@
 #include "log.h"
 
 #include <chrono>
+#include <algorithm>
 
 #define QUE_INF(fmt, ...) LOG_INF("que  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
 #define QUE_WRN(fmt, ...) LOG_WRN("que  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
@@ -74,26 +75,22 @@ int server_queue::get_new_id() {
     return new_id;
 }
 
-void server_queue::pop_deferred_task(int id_slot) {
+void server_queue::pop_deferred_task(int id_slot, int id_model) {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     if (!queue_tasks_deferred.empty()) {
-        // try to find a task that uses the specified slot
-        bool found = false;
-        for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
-            if (it->id_slot == id_slot) {
-                QUE_DBG("pop deferred task (use slot %d), id_task = %d\n", id_slot, it->id);
-                queue_tasks.emplace_front(std::move(*it));
-                queue_tasks_deferred.erase(it);
-                found = true;
-                break;
-            }
+        // try to find a task that uses the specified slot, then a task for the same model group
+        auto it = std::find_if(queue_tasks_deferred.begin(), queue_tasks_deferred.end(),
+                               [id_slot](const server_task & task) { return task.id_slot == id_slot; });
+        if (it == queue_tasks_deferred.end() && id_model != -1) {
+            it = std::find_if(queue_tasks_deferred.begin(), queue_tasks_deferred.end(),
+                              [id_model](const server_task & task) { return task.id_model == id_model; });
         }
-        // if not tasks found using the slot, just pop the first deferred task (default behavior)
-        if (!found) {
-            QUE_DBG("pop deferred task, id_task = %d\n", queue_tasks_deferred.front().id);
-            queue_tasks.emplace_front(std::move(queue_tasks_deferred.front()));
-            queue_tasks_deferred.pop_front();
+        if (it == queue_tasks_deferred.end()) {
+            it = queue_tasks_deferred.begin();
         }
+        QUE_DBG("pop deferred task, id_task = %d\n", it->id);
+        queue_tasks.emplace_front(std::move(*it));
+        queue_tasks_deferred.erase(it);
     }
     time_last_task = ggml_time_ms();
     condition_tasks.notify_one();
@@ -355,6 +352,9 @@ void server_response_reader::post_task(server_task && task, bool front) {
     GGML_ASSERT(id_tasks.empty() && "post_task() can only be called once per reader");
     GGML_ASSERT(!task.is_parent() && "not supported, use post_tasks() instead");
     task.index = 0;
+    if (task.id_model == -1) {
+        task.id_model = id_model;
+    }
     id_tasks.insert(task.id);
     states.push_back(task.create_state());
     queue_results.add_waiting_task_id(task.id);
@@ -368,10 +368,14 @@ void server_response_reader::post_tasks(std::vector<server_task> && tasks, bool 
     size_t index = 0;
     for (auto & task : tasks) {
         task.index = index++;
+        if (task.id_model == -1) {
+            task.id_model = id_model;
+        }
         states.push_back(task.create_state());
         // for child tasks
         for (auto & child_task : task.child_tasks) {
             child_task.index = index++;
+            child_task.id_model = task.id_model;
             states.push_back(child_task.create_state());
         }
     }
@@ -449,6 +453,7 @@ void server_response_reader::stop() {
             SRV_WRN("cancel task, id_task = %d\n", id_task);
             server_task task(SERVER_TASK_TYPE_CANCEL);
             task.id_target = id_task;
+            task.id_model  = id_model;
             queue_results.remove_waiting_task_id(id_task);
             cancel_tasks.push_back(std::move(task));
         }

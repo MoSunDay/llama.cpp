@@ -44,8 +44,9 @@ public:
     int get_new_id();
 
     // Call when the state of one slot is changed, it will move one task from deferred to main queue
-    // prioritize tasks that use the specified slot (otherwise, pop the first deferred task)
-    void pop_deferred_task(int id_slot);
+    // prioritize tasks that use the specified slot, then tasks for the same model group
+    // (id_model, multi-model mode only), otherwise pop the first deferred task
+    void pop_deferred_task(int id_slot, int id_model = -1);
 
     // if sleeping, request exiting sleep state and wait until it is done
     // returns immediately if not sleeping
@@ -173,13 +174,16 @@ struct server_response_reader {
     bool cancelled = false;
     int polling_interval_seconds;
 
+    // model group index stamped on every task posted by this reader (-1 = default group)
+    int id_model = -1;
+
     // tracking generation state and partial tool calls
     // only used by streaming completions
     std::vector<task_result_state> states;
 
     // should_stop function will be called each polling_interval_seconds
-    server_response_reader(server_queue & queue_tasks, server_response & queue_results, int polling_interval_seconds)
-        : queue_tasks(queue_tasks), queue_results(queue_results), polling_interval_seconds(polling_interval_seconds) {}
+    server_response_reader(server_queue & queue_tasks, server_response & queue_results, int polling_interval_seconds, int id_model = -1)
+        : queue_tasks(queue_tasks), queue_results(queue_results), polling_interval_seconds(polling_interval_seconds), id_model(id_model) {}
     ~server_response_reader() {
         stop();
     }

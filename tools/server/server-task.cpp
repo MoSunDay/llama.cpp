@@ -1528,7 +1528,35 @@ json server_task_result_metrics::to_json() {
         { "n_busy_slots_total",              n_busy_slots_total },
 
         { "slots",                           slots_data },
+
+        { "models",                           models_data },
     };
+}
+
+void server_task_result_metrics::accumulate(const server_task_result_metrics & other) {
+    n_idle_slots       += other.n_idle_slots;
+    n_processing_slots += other.n_processing_slots;
+    n_tasks_deferred    = std::max(n_tasks_deferred, other.n_tasks_deferred);
+    t_start             = t_start == 0 ? other.t_start : std::min(t_start, other.t_start);
+
+    n_prompt_tokens_processed_total += other.n_prompt_tokens_processed_total;
+    t_prompt_processing_total       += other.t_prompt_processing_total;
+    n_tokens_predicted_total        += other.n_tokens_predicted_total;
+    t_tokens_generation_total       += other.t_tokens_generation_total;
+
+    n_tokens_max = std::max(n_tokens_max, other.n_tokens_max);
+
+    n_prompt_tokens_processed += other.n_prompt_tokens_processed;
+    t_prompt_processing       += other.t_prompt_processing;
+    n_tokens_predicted        += other.n_tokens_predicted;
+    t_tokens_generation       += other.t_tokens_generation;
+
+    n_decode_total     += other.n_decode_total;
+    n_busy_slots_total += other.n_busy_slots_total;
+
+    for (const auto & [name, data] : other.models_data.items()) {
+        models_data[name] = data;
+    }
 }
 
 //

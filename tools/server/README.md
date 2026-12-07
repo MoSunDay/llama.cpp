@@ -214,8 +214,9 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--media-path PATH` | directory for loading local media files; files can be accessed via file:// URLs using relative paths (default: disabled) |
 | `--models-dir PATH` | directory containing models for the router server (default: disabled)<br/>(env: LLAMA_ARG_MODELS_DIR) |
 | `--models-preset PATH` | path to INI file containing model presets for the router server (default: disabled)<br/>(env: LLAMA_ARG_MODELS_PRESET) |
-| `--models-max N` | for router server, maximum number of models to load simultaneously (default: 4, 0 = unlimited)<br/>(env: LLAMA_ARG_MODELS_MAX) |
-| `--models-autoload, --no-models-autoload` | for router server, whether to automatically load models (default: enabled)<br/>(env: LLAMA_ARG_MODELS_AUTOLOAD) |
+| `--models-max N` | for router server and `--models-inproc`, maximum number of models to load simultaneously (default: 4, 0 = unlimited)<br/>(env: LLAMA_ARG_MODELS_MAX) |
+| `--models-inproc` | for multi-model server, load the models in the same process (one context per model) instead of spawning child processes<br/>(env: LLAMA_ARG_MODELS_INPROC) |
+| `--models-autoload, --no-models-autoload` | for router server and `--models-inproc`, whether to automatically load models (default: enabled)<br/>(env: LLAMA_ARG_MODELS_AUTOLOAD) |
 | `--jinja, --no-jinja` | whether to use jinja template engine for chat (default: enabled)<br/>(env: LLAMA_ARG_JINJA) |
 | `--reasoning-format FORMAT` | controls whether thought tags are allowed and/or extracted from the response, and in which format they're returned; one of:<br/>- none: leaves thoughts unparsed in `message.content`<br/>- deepseek: puts thoughts in `message.reasoning_content`<br/>- deepseek-legacy: keeps `<think>` tags in `message.content` while also populating `message.reasoning_content`<br/>(default: auto)<br/>(env: LLAMA_ARG_THINK) |
 | `-rea, --reasoning [on\|off\|auto]` | Use reasoning/thinking in the chat ('on', 'off', or 'auto', default: 'auto' (detect from template))<br/>(env: LLAMA_ARG_REASONING) |
@@ -1569,6 +1570,8 @@ For further documentation about this endpoint, please refer to [server internal 
 
 `llama-server` can be launched in a **router mode** that exposes an API for dynamically loading and unloading models. The main process (the "router") automatically forwards each request to the appropriate model instance.
 
+The models can also be loaded in the same process instead of child processes with `--models-inproc`, see [In-process multi-model server](#in-process-multi-model-server---models-inproc). The model sources, the presets and the request routing are the same in both modes.
+
 To start in router mode, launch `llama-server` **without specifying any model**:
 
 ```sh
@@ -1967,6 +1970,54 @@ Response:
   "success": true
 }
 ```
+
+### In-process multi-model server (`--models-inproc`)
+
+In router mode, each model is served by a child `llama-server` process. With `--models-inproc`, all the models are loaded in the **same process** instead: each model gets its own `llama_context` (and its own slots), and a single event loop serves all of them.
+
+```sh
+llama-server --models-inproc --models-preset ./my-models.ini
+llama-server --models-inproc --models-dir ./models_directory
+```
+
+The models are defined by the same sources as in router mode (cache, `--models-dir`, `--models-preset`), requests are routed the same way (`"model"` field for POST requests, `?model=` for GET requests) and `/models`, `/models/load` and `/models/unload` behave the same.
+
+Differences with the router mode:
+
+**Loading**:
+- The model selected with `-m`, `--hf-repo` or `--alias` is the default model, it must match one of the presets and is loaded on startup. Without `--models-dir` or `--models-preset`, a model given with `-m` is served alone (the flag is ignored). Otherwise the default model is the first one in alphabetical order (cached models included), use `--alias` to select it explicitly.
+- The other models are loaded by the first request that targets them (or by `/models/load`). Use `load-on-startup = true` in a preset to load a model at startup (at most `--models-max` models can be loaded on startup, otherwise the server exits with an error).
+- Unlike the router mode, a model loaded on demand (including its download) is loaded on the main thread: while it loads, the other models are not served and the load is not interrupted if the client disconnects.
+- `GET /health` reports the state of every model:
+
+```json
+{
+  "status": "ok",
+  "models": {
+    "model-a": "loaded",
+    "model-b": "unloaded"
+  }
+}
+```
+
+**Memory**: at most `--models-max` models are loaded at the same time (default: 4, `0` = unlimited). When a request needs a model that does not fit, the least recently used model without any request in flight is evicted to make room (it is reported as `unloaded`, the memory is released and it is reloaded by the next request that targets it). If every loaded model is busy, the request waits until one of them can be evicted.
+
+**Per-model options**: the command line arguments are shared by all the models, the model-specific options (context size, `n-gpu-layers`, `no-kv-offload`, chat template, ...) must be set in the preset. For example, to keep the KV cache of one model on the CPU:
+
+```ini
+[ggml-org/MY-MODEL-GGUF:Q8_0]
+n-gpu-layers = 99
+no-kv-offload = true
+```
+
+**Endpoints**:
+- `GET /props` returns the props of the default model, with the additional fields `role` (`"inproc"`), `max_instances` and `models_autoload`. `GET /props?model=X` returns the props of model `X`.
+- `GET /metrics` returns the aggregated metrics, plus one labeled series per loaded model (e.g. `llamacpp:model_prompt_tokens_total{model="X"}` and `llamacpp:model_loaded{model="X"}`).
+- `GET /slots` and `GET /slots?model=X`: the slot ids are unique across the models, each model has `--parallel` slots. Without `?model=`, the slots of the default model are reported. `POST /slots/{id_slot}` finds the model from the slot id and respects `--no-models-autoload`.
+- `POST /models/unload` returns 400 (`model 'X' is busy`) while requests are using the model: unlike the router mode, in-flight requests are not aborted, retry once they are done.
+- A model that fails to load is reported as `failed` and the request gets a 503, the load is not retried until `/models/load`.
+- `--no-models-autoload` and `?autoload=true` work like in router mode. A model released by `--sleep-idle-seconds` (reported as `sleeping`) is resumed by the next request, even with `--no-models-autoload`.
+- Not supported: `GET /models/sse`, `POST /models` (download) and `DELETE /models`. The list of models is fixed at startup.
 
 ## API errors
 

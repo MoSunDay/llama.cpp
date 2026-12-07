@@ -31,6 +31,9 @@ import wget
 
 DEFAULT_HTTP_TIMEOUT = 60
 
+# model names of the preset used by the in-process multi-model server tests (see ServerPreset.inproc())
+INPROC_MODEL_NAMES = ("inproc-story", "inproc-story-infill")
+
 
 class ServerResponse:
     headers: dict
@@ -89,6 +92,7 @@ class ServerProcess:
     models_dir: str | None = None
     models_max: int | None = None
     models_preset: str | None = None
+    models_inproc: bool | None = None
     no_models_autoload: bool | None = None
     lora_files: List[str] | None = None
     enable_ctx_shift: int | None = False
@@ -166,6 +170,8 @@ class ServerProcess:
             server_args.extend(["--models-max", self.models_max])
         if self.models_preset:
             server_args.extend(["--models-preset", self.models_preset])
+        if self.models_inproc:
+            server_args.append("--models-inproc")
         if self.n_batch:
             server_args.extend(["--batch-size", self.n_batch])
         if self.n_ubatch:
@@ -482,10 +488,11 @@ class ServerPreset:
     @staticmethod
     def load_all() -> None:
         """ Load all server presets to ensure model files are cached. """
+        # helpers (prefixed with "_") are not presets
         servers: List[ServerProcess] = [
             method()
             for name, method in ServerPreset.__dict__.items()
-            if callable(method) and name != "load_all"
+            if callable(method) and name != "load_all" and not name.startswith("_")
         ]
         for server in servers:
             server.offline = False
@@ -611,6 +618,40 @@ class ServerPreset:
         server.n_predict = 16
         server.seed = 42
         return server
+
+    @staticmethod
+    def inproc() -> ServerProcess:
+        # in-process multi-model server, the models are defined by an INI preset
+        server = ServerProcess()
+        server.offline = True # will be downloaded by load_all()
+        server.model_file = None
+        server.model_hf_repo = None
+        server.model_hf_file = None
+        # the alias selects the default model (the first model of the preset)
+        server.model_alias = INPROC_MODEL_NAMES[0]
+        server.models_inproc = True
+        server.models_preset = ServerPreset._write_inproc_preset()
+        server.n_slots = 2
+        server.n_predict = 16
+        server.seed = 42
+        return server
+
+    @staticmethod
+    def _write_inproc_preset() -> str:
+        """ Write the model preset of the in-process multi-model tests, return its path. """
+        path = os.path.join(TMP_DIR, "inproc-models.ini")
+        os.makedirs(TMP_DIR, exist_ok=True)
+        with open(path, "w") as f:
+            f.write(
+                f"[{INPROC_MODEL_NAMES[0]}]\n"
+                "hf-repo = ggml-org/test-model-stories260K\n"
+                "\n"
+                f"[{INPROC_MODEL_NAMES[1]}]\n"
+                "hf-repo = ggml-org/test-model-stories260K-infill\n"
+                "; per-model option, only this model keeps its KV cache on the CPU\n"
+                "no-kv-offload = true\n"
+            )
+        return path
 
 
 def parallel_function_calls(function_list: List[Tuple[Callable[..., Any], Tuple[Any, ...]]]) -> List[Any]:

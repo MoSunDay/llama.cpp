@@ -3225,29 +3225,36 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--models-dir"}, "PATH",
-        "directory containing models for the router server (default: disabled)",
+        "directory containing models for the router server and --models-inproc (default: disabled)",
         [](common_params & params, const std::string & value) {
             params.models_dir = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MODELS_DIR"));
     add_opt(common_arg(
         {"--models-preset"}, "PATH",
-        "path to INI file containing model presets for the router server (default: disabled)",
+        "path to INI file containing model presets for the router server and --models-inproc (default: disabled)",
         [](common_params & params, const std::string & value) {
             params.models_preset = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MODELS_PRESET"));
     add_opt(common_arg(
         {"--models-max"}, "N",
-        string_format("for router server, maximum number of models to load simultaneously (default: %d, 0 = unlimited)", params.models_max),
+        string_format("for router server and --models-inproc, maximum number of models to load simultaneously (default: %d, 0 = unlimited)", params.models_max),
         [](common_params & params, int value) {
             params.models_max = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MODELS_MAX"));
     add_opt(common_arg(
+        {"--models-inproc"},
+        "for multi-model server, load the models in the same process (one context per model) instead of spawning child processes",
+        [](common_params & params) {
+            params.models_inproc = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MODELS_INPROC"));
+    add_opt(common_arg(
         {"--models-autoload"},
         {"--no-models-autoload"},
-        string_format("for router server, whether to automatically load models (default: %s)", params.models_autoload ? "enabled" : "disabled"),
+        string_format("for router server and --models-inproc, whether to automatically load models (default: %s)", params.models_autoload ? "enabled" : "disabled"),
         [](common_params & params, bool value) {
             params.models_autoload = value;
         }

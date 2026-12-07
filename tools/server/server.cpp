@@ -2,6 +2,8 @@
 #include "server-http.h"
 #include "server-models.h"
 #include "server-cors-proxy.h"
+#include "multi/server-model-presets.h"
+#include "multi/server-model-routes.h"
 #include "server-stream.h"
 #include "server-tools.h"
 
@@ -13,6 +15,7 @@
 #include "log.h"
 
 #include <atomic>
+#include <climits>
 #include <clocale>
 #include <exception>
 #include <signal.h>
@@ -110,25 +113,17 @@ int llama_server(int argc, char ** argv) {
     const bool is_router_server = params.model.path.empty()
                                && params.model.hf_repo.empty();
 
+    // in-process multi-model server: the models are loaded in this process instead of router mode
+    const bool is_inproc_server = params.models_inproc && (is_router_server || !params.models_dir.empty() || !params.models_preset.empty());
+    if (params.models_inproc && !is_inproc_server) {
+        SRV_WRN("%s", "--models-inproc needs --models-dir or --models-preset when a model is given with -m, ignoring it\n");
+    }
+
     // skip device enumeration so the CUDA primary context stays uncreated
-    common_params_print_info(params, !is_router_server);
+    common_params_print_info(params, !is_router_server || is_inproc_server);
 
-    if (!is_router_server) {
-        // validate batch size for embeddings
-        // embeddings require all tokens to be processed in a single ubatch
-        // see https://github.com/ggml-org/llama.cpp/issues/12836
-        if (params.embedding && params.n_batch > params.n_ubatch) {
-            SRV_WRN("embeddings enabled with n_batch (%d) > n_ubatch (%d)\n", params.n_batch, params.n_ubatch);
-            SRV_WRN("setting n_batch = n_ubatch = %d to avoid assertion failure\n", params.n_ubatch);
-            params.n_batch = params.n_ubatch;
-        }
-
-        if (params.n_parallel < 0) {
-            SRV_INF("%s", "n_parallel is set to auto, using n_parallel = 4 and kv_unified = true\n");
-
-            params.n_parallel = 4;
-            params.kv_unified = true;
-        }
+    if (!is_router_server || is_inproc_server) {
+        server_params_adjust(params);
     }
 
     // for consistency between server router mode and single-model mode, we set the same model name as alias
@@ -139,6 +134,16 @@ int llama_server(int argc, char ** argv) {
 
     // struct that contains llama context and inference
     server_context ctx_server;
+
+    if (is_inproc_server) {
+        // create the model groups (no model is loaded yet), the routes need them
+        try {
+            ctx_server.init_models(params, server_models_load_presets(params, argc, argv));
+        } catch (const std::exception & e) {
+            SRV_ERR("failed to initialize the models: %s\n", e.what());
+            return 1;
+        }
+    }
 
     server_http_context ctx_http;
     if (!ctx_http.init(params)) {
@@ -152,11 +157,12 @@ int llama_server(int argc, char ** argv) {
 
     // register API routes
     server_child child; // only used in non-router mode
-    server_routes routes(params, ctx_server);
+    server_routes routes(params, *ctx_server.default_group(), is_inproc_server ? -1 : INT32_MIN);
     server_tools tools;
 
     std::optional<server_models_routes> models_routes{};
-    if (is_router_server) {
+    std::optional<server_model_routes> inproc_routes{};
+    if (is_router_server && !is_inproc_server) {
         // setup server instances manager
         try {
             models_routes.emplace(params, argc, argv);
@@ -200,6 +206,13 @@ int llama_server(int argc, char ** argv) {
         ctx_http.post("/models/unload",        ex_wrapper(models_routes->post_router_models_unload));
         ctx_http.get ("/models/sse",           ex_wrapper(models_routes->get_router_models_sse));
         ctx_http.del ("/models",               ex_wrapper(models_routes->del_router_models));
+    } else if (is_inproc_server) {
+        // in-process multi-model server: route the requests to the model groups
+        inproc_routes.emplace(params, ctx_server);
+        inproc_routes->assign(routes);
+
+        ctx_http.post("/models/load",          ex_wrapper(inproc_routes->post_models_load));
+        ctx_http.post("/models/unload",        ex_wrapper(inproc_routes->post_models_unload));
     }
 
     ctx_http.get ("/health",                   ex_wrapper(routes.get_health)); // public endpoint (no API key check)
@@ -251,7 +264,7 @@ int llama_server(int argc, char ** argv) {
     server_http_context::handler_t stream_get_h;
     server_http_context::handler_t streams_lookup_h;
     server_http_context::handler_t stream_delete_h;
-    if (is_router_server) {
+    if (is_router_server && !is_inproc_server) {
         stream_get_h     = models_routes->router_stream_get;
         streams_lookup_h = models_routes->router_streams_lookup;
         stream_delete_h  = models_routes->router_stream_delete;
@@ -321,7 +334,7 @@ int llama_server(int argc, char ** argv) {
 
     if (child.is_child() && child.get_mode() == SERVER_CHILD_MODE_DOWNLOAD) {
         return child.run_download(params);
-    } else if (!is_router_server) {
+    } else if (!is_router_server && !is_inproc_server) {
         // single-model mode (NOT spawned by router)
         try {
             common_models_handler_apply(models_handler, params);
@@ -337,7 +350,7 @@ int llama_server(int argc, char ** argv) {
 
     std::function<void()> clean_up;
 
-    if (is_router_server) {
+    if (is_router_server && !is_inproc_server) {
         SRV_INF("%s", "starting router server, no model will be loaded in this process\n");
 
         clean_up = [&models_routes]() {
@@ -391,10 +404,21 @@ int llama_server(int argc, char ** argv) {
             });
         }
 
-        // load the model
-        SRV_INF("%s", "loading model\n");
+        // load the model(s)
+        SRV_INF("%s", is_inproc_server ? "loading models\n" : "loading model\n");
 
-        if (!ctx_server.load_model(params)) {
+        bool loaded = false;
+        if (is_inproc_server) {
+            // throws on invalid configuration (e.g. more models to load on startup than --models-max)
+            try {
+                loaded = ctx_server.load_models();
+            } catch (const std::exception & e) {
+                SRV_ERR("failed to load the models: %s\n", e.what());
+            }
+        } else {
+            loaded = ctx_server.load_model(params);
+        }
+        if (!loaded) {
             clean_up();
             if (ctx_http.thread.joinable()) {
                 ctx_http.thread.join();
@@ -403,10 +427,12 @@ int llama_server(int argc, char ** argv) {
             return 1;
         }
 
-        routes.update_meta(ctx_server);
+        if (!is_inproc_server) {
+            routes.update_meta(*ctx_server.default_group());
+        }
         ctx_http.is_ready.store(true);
 
-        SRV_INF("%s", "model loaded\n");
+        SRV_INF("%s", is_inproc_server ? "models loaded\n" : "model loaded\n");
 
         shutdown_handler = [&](int) {
             // this will unblock start_loop()
@@ -429,7 +455,7 @@ int llama_server(int argc, char ** argv) {
     SetConsoleCtrlHandler(reinterpret_cast<PHANDLER_ROUTINE>(console_ctrl_handler), true);
 #endif
 
-    if (is_router_server) {
+    if (is_router_server && !is_inproc_server) {
         SRV_INF("router server is listening on %s\n", ctx_http.listening_address.c_str());
         SRV_WRN("%s", "NOTE: router mode is experimental\n");
         SRV_WRN("%s", "      it is not recommended to use this mode in untrusted environments\n");
