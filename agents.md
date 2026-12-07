@@ -1,4 +1,4 @@
-Commit: 3fc4e105279105106b08a133a4e3e483116e621f (含本地未提交改动)
+Commit: fa6c72c7521327a6c2c1ffdef3ba6fc4232fdd4f（fork 基线 3fc4e10，server-cache 工作已入库）
 
 # MoSunDay/llama.cpp fork - 逻辑结构图
 
